@@ -30,11 +30,31 @@ const COLORS = {
 
 const Tab = createBottomTabNavigator();
 const todayKey = () => new Date().toISOString().slice(0, 10);
+const localDateKey = (date: Date) =>
+  `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(
+    date.getDate(),
+  ).padStart(2, '0')}`;
+const currentMonthKey = () => localDateKey(new Date()).slice(0, 7);
 const daysBetween = (from: Date, to: Date) =>
   Math.floor((to.setHours(0, 0, 0, 0) - from.setHours(0, 0, 0, 0)) / 86400000);
+const billDueDate = (dueDay: number, monthOffset = 0) => {
+  const now = new Date();
+  const month = now.getMonth() + monthOffset;
+  const monthEnd = new Date(now.getFullYear(), month + 1, 0).getDate();
+  return new Date(now.getFullYear(), month, Math.min(dueDay, monthEnd));
+};
+const daysUntilNextBill = (dueDay: number) => {
+  const today = new Date();
+  const due = billDueDate(dueDay);
+  return daysBetween(new Date(today), due) < 0
+    ? daysBetween(new Date(today), billDueDate(dueDay, 1))
+    : daysBetween(new Date(today), due);
+};
 
 type Habit = { id: string; name: string; doneDates: string[] };
-type Bill = { id: string; name: string; date: string; amount: number };
+type Payday = { id: string; name: string; date: string; amount: number };
+type MonthlyBill = { id: string; name: string; dueDay: number; amount?: number; paidMonth?: string };
+type SpendingEntry = { id: string; date: string; amount: number; category: string };
 type Run = { id: string; date: string; miles: number };
 type GarageEntry = { id: string; date: string; mileage: number; work: string };
 type Countdown = { id: string; name: string; date: string };
@@ -208,53 +228,278 @@ function HomeScreen() {
 }
 
 function MoneyScreen() {
-  const [bills, setBills] = useStoredState<Bill[]>('rebuild.bills', []);
-  const [open, setOpen] = useState(false);
-  const [name, setName] = useState('');
-  const [date, setDate] = useState('');
-  const [amount, setAmount] = useState('');
+  const [paydays, setPaydays] = useStoredState<Payday[]>('rebuild.bills', []);
+  const [bills, setBills] = useStoredState<MonthlyBill[]>('rebuild.monthlyBills', [
+    { id: 'car-payment', name: 'Car payment', amount: 269.98, dueDay: 26 },
+    { id: 'rent', name: 'Rent', amount: 600, dueDay: 3 },
+    { id: 'car-insurance', name: 'Car insurance', dueDay: 15 },
+  ]);
+  const [spending, setSpending] = useStoredState<SpendingEntry[]>('rebuild.spending', []);
+  const [billModalOpen, setBillModalOpen] = useState(false);
+  const [editingBillId, setEditingBillId] = useState<string | null>(null);
+  const [billName, setBillName] = useState('');
+  const [billDueDay, setBillDueDay] = useState('');
+  const [billAmount, setBillAmount] = useState('');
+  const [paydayModalOpen, setPaydayModalOpen] = useState(false);
+  const [paydayName, setPaydayName] = useState('');
+  const [paydayDate, setPaydayDate] = useState('');
+  const [paydayAmount, setPaydayAmount] = useState('');
+  const [spendingAmount, setSpendingAmount] = useState('');
+  const [spendingCategory, setSpendingCategory] = useState('Gas');
 
-  const sorted = [...bills].sort((a, b) => a.date.localeCompare(b.date));
+  const sortedPaydays = [...paydays].sort((a, b) => a.date.localeCompare(b.date));
+  const sortedBills = [...bills].sort(
+    (a, b) => daysUntilNextBill(a.dueDay) - daysUntilNextBill(b.dueDay),
+  );
+  const today = localDateKey(new Date());
+  const weekStart = new Date();
+  weekStart.setHours(0, 0, 0, 0);
+  weekStart.setDate(weekStart.getDate() - ((weekStart.getDay() + 6) % 7));
+  const weekStartKey = localDateKey(weekStart);
+  const todaySpending = spending
+    .filter((entry) => entry.date === today)
+    .reduce((sum, entry) => sum + entry.amount, 0);
+  const weekSpending = spending
+    .filter((entry) => entry.date >= weekStartKey && entry.date <= today)
+    .reduce((sum, entry) => sum + entry.amount, 0);
+  const categories = ['Gas', 'Energy drinks', 'Food', 'Store', 'Other'];
 
-  const addBill = () => {
-    if (!name.trim() || !date.trim() || !amount.trim()) return;
-    setBills((old) => [
+  const openBillEditor = (bill?: MonthlyBill) => {
+    setEditingBillId(bill?.id ?? null);
+    setBillName(bill?.name ?? '');
+    setBillDueDay(bill ? String(bill.dueDay) : '');
+    setBillAmount(bill?.amount === undefined ? '' : String(bill.amount));
+    setBillModalOpen(true);
+  };
+
+  const saveBill = () => {
+    const dueDay = Number(billDueDay);
+    const amountValue = billAmount.trim() ? Number(billAmount) : undefined;
+    if (
+      !billName.trim() ||
+      !Number.isInteger(dueDay) ||
+      dueDay < 1 ||
+      dueDay > 31 ||
+      (billAmount.trim() &&
+        (amountValue === undefined || !Number.isFinite(amountValue) || amountValue < 0))
+    ) {
+      Alert.alert('Check bill details', 'Add a name, due day from 1 to 31, and a valid amount.');
+      return;
+    }
+
+    setBills((old) => {
+      const item: MonthlyBill = {
+        id: editingBillId ?? Date.now().toString(),
+        name: billName.trim(),
+        dueDay,
+        ...(amountValue === undefined ? {} : { amount: amountValue }),
+        ...(editingBillId
+          ? { paidMonth: old.find((bill) => bill.id === editingBillId)?.paidMonth }
+          : {}),
+      };
+      return editingBillId
+        ? old.map((bill) => (bill.id === editingBillId ? item : bill))
+        : [...old, item];
+    });
+    setBillModalOpen(false);
+  };
+
+  const toggleBillPaid = (bill: MonthlyBill) => {
+    const month = currentMonthKey();
+    setBills((old) =>
+      old.map((item) =>
+        item.id === bill.id
+          ? { ...item, paidMonth: item.paidMonth === month ? undefined : month }
+          : item,
+      ),
+    );
+  };
+
+  const addPayday = () => {
+    if (!paydayName.trim() || !paydayDate.trim() || !paydayAmount.trim()) return;
+    setPaydays((old) => [
       ...old,
-      { id: Date.now().toString(), name: name.trim(), date, amount: Number(amount) },
+      {
+        id: Date.now().toString(),
+        name: paydayName.trim(),
+        date: paydayDate,
+        amount: Number(paydayAmount),
+      },
     ]);
-    setName('');
-    setDate('');
-    setAmount('');
-    setOpen(false);
+    setPaydayName('');
+    setPaydayDate('');
+    setPaydayAmount('');
+    setPaydayModalOpen(false);
+  };
+
+  const addSpending = () => {
+    const amount = Number(spendingAmount);
+    if (!spendingAmount.trim() || !Number.isFinite(amount) || amount <= 0) {
+      Alert.alert('Enter an amount', 'Add a spending amount greater than zero.');
+      return;
+    }
+    setSpending((old) => [
+      {
+        id: Date.now().toString(),
+        date: localDateKey(new Date()),
+        amount,
+        category: spendingCategory,
+      },
+      ...old,
+    ]);
+    setSpendingAmount('');
   };
 
   return (
     <Screen title="Money">
-      <AddButton label="Add obligation" onPress={() => setOpen(true)} />
-      {sorted.map((bill) => {
-        const target = new Date(`${bill.date}T00:00:00`);
+      <View style={styles.rowBetween}>
+        <Text style={styles.sectionHeading}>BILLS</Text>
+        <Pressable style={styles.smallAddButton} onPress={() => openBillEditor()}>
+          <Ionicons name="add" size={20} color={COLORS.bg} />
+          <Text style={styles.smallAddButtonText}>Add bill</Text>
+        </Pressable>
+      </View>
+      {sortedBills.map((bill) => {
+        const left = daysUntilNextBill(bill.dueDay);
+        const paid = bill.paidMonth === currentMonthKey();
+        const ordinal =
+          bill.dueDay % 100 >= 11 && bill.dueDay % 100 <= 13
+            ? 'th'
+            : ['th', 'st', 'nd', 'rd'][bill.dueDay % 10] ?? 'th';
+        return (
+          <View key={bill.id} style={styles.listCard}>
+            <Pressable
+              style={[styles.billCheck, paid && styles.billCheckPaid]}
+              onPress={() => toggleBillPaid(bill)}
+              accessibilityRole="checkbox"
+              accessibilityState={{ checked: paid }}
+              accessibilityLabel={`${bill.name} paid this month`}
+            >
+              {paid && <Ionicons name="checkmark" size={19} color={COLORS.bg} />}
+            </Pressable>
+            <View style={{ flex: 1 }}>
+              <Text style={[styles.itemTitle, paid && styles.doneText]}>{bill.name}</Text>
+              <Text style={styles.muted}>
+                Due on the {bill.dueDay}{ordinal} · {left === 0 ? 'due today' : `${left} days left`}
+              </Text>
+            </View>
+            <View style={styles.alignRight}>
+              <Text style={styles.itemAmount}>
+                {bill.amount === undefined ? '—' : `$${bill.amount.toFixed(2)}`}
+              </Text>
+              <View style={styles.rowActions}>
+                <Pressable
+                  onPress={() => openBillEditor(bill)}
+                  style={styles.iconButton}
+                  accessibilityLabel={`Edit ${bill.name}`}
+                >
+                  <Ionicons name="create-outline" size={20} color={COLORS.blue} />
+                </Pressable>
+                <Pressable
+                  onPress={() =>
+                    Alert.alert('Delete bill?', bill.name, [
+                      { text: 'Cancel', style: 'cancel' },
+                      {
+                        text: 'Delete',
+                        style: 'destructive',
+                        onPress: () => setBills((old) => old.filter((item) => item.id !== bill.id)),
+                      },
+                    ])
+                  }
+                  style={styles.iconButton}
+                  accessibilityLabel={`Delete ${bill.name}`}
+                >
+                  <Ionicons name="trash-outline" size={19} color={COLORS.red} />
+                </Pressable>
+              </View>
+            </View>
+          </View>
+        );
+      })}
+      {bills.length === 0 && <Text style={styles.empty}>No bills yet</Text>}
+
+      <Text style={styles.sectionHeading}>SPENDING</Text>
+      <Card>
+        <View style={styles.moneyTotals}>
+          <View style={styles.moneyTotal}>
+            <Text style={styles.heroLabel}>TODAY</Text>
+            <Text style={styles.moneyTotalValue}>${todaySpending.toFixed(2)}</Text>
+          </View>
+          <View style={styles.moneyTotal}>
+            <Text style={styles.heroLabel}>THIS WEEK</Text>
+            <Text style={styles.moneyTotalValue}>${weekSpending.toFixed(2)}</Text>
+          </View>
+        </View>
+        <Field value={spendingAmount} onChangeText={setSpendingAmount} placeholder="Amount" numeric />
+        <View style={styles.categoryWrap}>
+          {categories.map((category) => (
+            <Pressable
+              key={category}
+              onPress={() => setSpendingCategory(category)}
+              style={[
+                styles.categoryChip,
+                spendingCategory === category && styles.categoryChipSelected,
+              ]}
+            >
+              <Text
+                style={[
+                  styles.categoryChipText,
+                  spendingCategory === category && styles.categoryChipTextSelected,
+                ]}
+              >
+                {category}
+              </Text>
+            </Pressable>
+          ))}
+        </View>
+        <Pressable style={styles.primaryButton} onPress={addSpending}>
+          <Text style={styles.primaryButtonText}>Add spending</Text>
+        </Pressable>
+      </Card>
+      {spending.map((entry) => (
+        <View key={entry.id} style={styles.listCard}>
+          <View style={{ flex: 1 }}>
+            <Text style={styles.itemTitle}>{entry.category}</Text>
+            <Text style={styles.muted}>{entry.date}</Text>
+          </View>
+          <Text style={styles.itemAmount}>${entry.amount.toFixed(2)}</Text>
+          <Pressable
+            onPress={() => setSpending((old) => old.filter((item) => item.id !== entry.id))}
+            style={styles.iconButton}
+            accessibilityLabel={`Delete ${entry.category} spending`}
+          >
+            <Ionicons name="trash-outline" size={19} color={COLORS.red} />
+          </Pressable>
+        </View>
+      ))}
+      {spending.length === 0 && <Text style={styles.empty}>No spending logged yet</Text>}
+
+      <Text style={styles.sectionHeading}>PAYDAY COUNTDOWN</Text>
+      <AddButton label="Add payday" onPress={() => setPaydayModalOpen(true)} />
+      {sortedPaydays.map((payday) => {
+        const target = new Date(`${payday.date}T00:00:00`);
         const left = daysBetween(new Date(), target);
         return (
           <Pressable
-            key={bill.id}
+            key={payday.id}
             onLongPress={() =>
-              Alert.alert('Remove item?', bill.name, [
+              Alert.alert('Remove payday?', payday.name, [
                 { text: 'Cancel', style: 'cancel' },
                 {
                   text: 'Remove',
                   style: 'destructive',
-                  onPress: () => setBills((old) => old.filter((item) => item.id !== bill.id)),
+                  onPress: () => setPaydays((old) => old.filter((item) => item.id !== payday.id)),
                 },
               ])
             }
             style={styles.listCard}
           >
             <View style={{ flex: 1 }}>
-              <Text style={styles.itemTitle}>{bill.name}</Text>
-              <Text style={styles.muted}>{bill.date}</Text>
+              <Text style={styles.itemTitle}>{payday.name}</Text>
+              <Text style={styles.muted}>{payday.date}</Text>
             </View>
             <View style={styles.alignRight}>
-              <Text style={styles.itemAmount}>${bill.amount.toFixed(2)}</Text>
+              <Text style={styles.itemAmount}>${payday.amount.toFixed(2)}</Text>
               <Text style={[styles.muted, left < 0 && { color: COLORS.red }]}>
                 {left < 0 ? `${Math.abs(left)} days overdue` : `${left} days left`}
               </Text>
@@ -262,19 +507,48 @@ function MoneyScreen() {
           </Pressable>
         );
       })}
-      {bills.length === 0 && <Text style={styles.empty}>No obligations yet</Text>}
+      {paydays.length === 0 && <Text style={styles.empty}>No payday countdowns yet</Text>}
 
-      <Modal visible={open} transparent animationType="fade" onRequestClose={() => setOpen(false)}>
+      <Modal
+        visible={billModalOpen}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setBillModalOpen(false)}
+      >
         <View style={styles.modalBackdrop}>
           <Card style={styles.modalCard}>
-            <Text style={styles.modalTitle}>Add obligation</Text>
-            <Field value={name} onChangeText={setName} placeholder="Name" />
-            <Field value={date} onChangeText={setDate} placeholder="Date (YYYY-MM-DD)" />
-            <Field value={amount} onChangeText={setAmount} placeholder="Amount" numeric />
-            <Pressable style={styles.primaryButton} onPress={addBill}>
-              <Text style={styles.primaryButtonText}>Add</Text>
+            <Text style={styles.modalTitle}>{editingBillId ? 'Edit bill' : 'Add bill'}</Text>
+            <Field value={billName} onChangeText={setBillName} placeholder="Name" />
+            <Field value={billDueDay} onChangeText={setBillDueDay} placeholder="Due day (1-31)" numeric />
+            <Field value={billAmount} onChangeText={setBillAmount} placeholder="Amount (optional)" numeric />
+            <Pressable style={styles.primaryButton} onPress={saveBill}>
+              <Text style={styles.primaryButtonText}>
+                {editingBillId ? 'Save changes' : 'Add bill'}
+              </Text>
             </Pressable>
-            <Pressable style={styles.cancelButton} onPress={() => setOpen(false)}>
+            <Pressable style={styles.cancelButton} onPress={() => setBillModalOpen(false)}>
+              <Text style={styles.cancelText}>Cancel</Text>
+            </Pressable>
+          </Card>
+        </View>
+      </Modal>
+
+      <Modal
+        visible={paydayModalOpen}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setPaydayModalOpen(false)}
+      >
+        <View style={styles.modalBackdrop}>
+          <Card style={styles.modalCard}>
+            <Text style={styles.modalTitle}>Add payday</Text>
+            <Field value={paydayName} onChangeText={setPaydayName} placeholder="Name" />
+            <Field value={paydayDate} onChangeText={setPaydayDate} placeholder="Date (YYYY-MM-DD)" />
+            <Field value={paydayAmount} onChangeText={setPaydayAmount} placeholder="Amount" numeric />
+            <Pressable style={styles.primaryButton} onPress={addPayday}>
+              <Text style={styles.primaryButtonText}>Add payday</Text>
+            </Pressable>
+            <Pressable style={styles.cancelButton} onPress={() => setPaydayModalOpen(false)}>
               <Text style={styles.cancelText}>Cancel</Text>
             </Pressable>
           </Card>
@@ -729,6 +1003,17 @@ const styles = StyleSheet.create({
     marginBottom: 12,
   },
   addButtonText: { color: COLORS.bg, fontSize: 16, fontWeight: '900', marginLeft: 6 },
+  smallAddButton: {
+    height: 38,
+    minWidth: 102,
+    borderRadius: 12,
+    backgroundColor: COLORS.accent,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 8,
+  },
+  smallAddButtonText: { color: COLORS.bg, fontSize: 14, fontWeight: '900', marginRight: 10 },
   listCard: {
     minHeight: 72,
     borderRadius: 14,
@@ -743,7 +1028,44 @@ const styles = StyleSheet.create({
   itemTitle: { color: COLORS.text, fontSize: 17, fontWeight: '800' },
   itemAmount: { color: COLORS.text, fontSize: 17, fontWeight: '900' },
   alignRight: { alignItems: 'flex-end' },
+  rowActions: { flexDirection: 'row', marginTop: 2 },
+  iconButton: {
+    width: 36,
+    height: 36,
+    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginLeft: 4,
+  },
+  billCheck: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    borderWidth: 2,
+    borderColor: COLORS.accent,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginRight: 12,
+  },
+  billCheckPaid: { backgroundColor: COLORS.accent, borderColor: COLORS.accent },
   empty: { color: COLORS.muted, textAlign: 'center', marginTop: 40 },
+  moneyTotals: { flexDirection: 'row', marginBottom: 16 },
+  moneyTotal: { flex: 1 },
+  moneyTotalValue: { color: COLORS.text, fontSize: 26, fontWeight: '900', marginTop: 4 },
+  categoryWrap: { flexDirection: 'row', flexWrap: 'wrap', marginHorizontal: -4, marginBottom: 10 },
+  categoryChip: {
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    borderRadius: 20,
+    borderWidth: 1,
+    borderColor: COLORS.line,
+    backgroundColor: COLORS.card2,
+    marginHorizontal: 4,
+    marginBottom: 8,
+  },
+  categoryChipSelected: { backgroundColor: COLORS.accent, borderColor: COLORS.accent },
+  categoryChipText: { color: COLORS.muted, fontSize: 13, fontWeight: '800' },
+  categoryChipTextSelected: { color: COLORS.bg },
   input: {
     height: 54,
     borderRadius: 12,
